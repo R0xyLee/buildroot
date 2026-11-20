@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+NAME=S41ok8mp-net
+PIDFILE=/run/ok8mp-net.pid
+IFSTATE=/var/run/ifstate
+
+sync_port()
+{
+	iface=$1
+	port=/sys/class/net/$iface
+	[ -d "$port" ] || return 0
+
+	# An administratively down port must be up to report carrier.
+	if ! { read -r carrier < "$port/carrier"; } 2>/dev/null; then
+		ip link set dev "$iface" up
+		return
+	fi
+
+	if grep -q "^$iface=" "$IFSTATE" 2>/dev/null; then
+		if [ "$carrier" = 0 ]; then
+			# ifdown stops DHCP and drops this port's addresses and routes.
+			ifdown "$iface"
+			ip link set dev "$iface" up
+		fi
+	elif [ "$carrier" = 1 ]; then
+		ifup "$iface"
+	fi
+}
+
+monitor()
+{
+	trap 'exit 0' INT TERM
+	while :; do
+		sync_port eth0
+		sync_port eth1
+		sleep 2
+	done
+}
+
+status()
+{
+	start-stop-daemon -K -q -t -p "$PIDFILE" -n "$NAME"
+}
+
+start()
+{
+	# Keep the kernel-configured transport intact for an NFS root.
+	if awk '$2 == "/" && ($3 == "nfs" || $3 == "nfs4") { found = 1 } END { exit !found }' /proc/mounts; then
+		return 0
+	fi
+	start-stop-daemon -S -q -o -b -m -p "$PIDFILE" -n "$NAME" -a "/etc/init.d/$NAME" -- monitor
+}
+
+stop()
+{
+	start-stop-daemon -K -q -o -p "$PIDFILE" -n "$NAME" || return
+	for attempt in 1 2 3 4 5; do
+		status || return 0
+		sleep 1
+	done
+	! status
+}
+
+case "${1:-}" in
+	start|stop|status|monitor) "$1" ;;
+	restart) stop && start ;;
+	*) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+esac
