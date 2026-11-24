@@ -1,0 +1,39 @@
+adbd: Reset the shell OOM score through /proc/self
+
+Use oom_score_adj to restore the shell child's default OOM score before
+exec. Zero has the same meaning as the previous adjustment and the
+current proc path avoids the kernel's deprecation warning.
+
+--- a/core/adbd/services.c
++++ b/core/adbd/services.c
+@@ -309,15 +309,13 @@ static int create_subprocess(const char *cmd, const char *arg0, const char *arg1,
+         adb_close(pts);
+         adb_close(ptm);
+ 
+-        // set OOM adjustment to zero
+-        char text[64];
+-        snprintf(text, sizeof text, "/proc/%d/oom_adj", getpid());
+-        int fd = adb_open(text, O_WRONLY);
++        // Restore the default OOM score before executing the shell.
++        int fd = adb_open("/proc/self/oom_score_adj", O_WRONLY);
+         if (fd >= 0) {
+             adb_write(fd, "0", 1);
+             adb_close(fd);
+         } else {
+-           D("adb: unable to open %s\n", text);
++           D("adb: unable to open /proc/self/oom_score_adj\n");
+         }
+         execl(cmd, cmd, arg0, arg1, NULL);
+         fprintf(stderr, "- exec '%s' failed: %s (%d) -\n",
+@@ -324,10 +322,7 @@ static int create_subprocess(const char *cmd, const char *arg0, const char *arg1,
+                 cmd, strerror(errno), errno);
+         exit(-1);
+     } else {
+-        // Don't set child's OOM adjustment to zero.
+-        // Let the child do it itself, as sometimes the parent starts
+-        // running before the child has a /proc/pid/oom_adj.
+-        // """adb: unable to open /proc/644/oom_adj""" seen in some logs.
++        // The child adjusts its OOM score before executing the shell.
+         return ptm;
+     }
+ #endif /* !HAVE_WIN32_PROC */

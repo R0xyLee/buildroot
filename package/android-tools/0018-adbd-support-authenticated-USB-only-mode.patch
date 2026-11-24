@@ -1,0 +1,363 @@
+Subject: [PATCH] adbd: support authenticated USB-only mode
+
+Use pre-enrolled ADB keys and require FunctionFS in USB-only mode.
+The Debian source omits libmincrypt, so verify the ADB RSA
+challenge using the already-linked crypto library.
+
+Upstream: not applicable (Buildroot non-Android daemon)
+Signed-off-by: R0xy <liluoxi.llx@alibaba-inc.com>
+
+--- a/core/adbd/adb.c
++++ b/core/adbd/adb.c
+@@ -58,6 +58,7 @@
+ static int auth_enabled = 0;
+ 
+ #if !ADB_HOST
++int adb_usb_only;
+ static const char *adb_device_banner = "device";
+ #endif
+ 
+@@ -343,6 +344,7 @@
+     apacket *p;
+     int ret;
+ 
++    t->auth_pending = 0;
+     ret = adb_auth_generate_token(t->token, sizeof(t->token));
+     if (ret != sizeof(t->token)) {
+         D("Error generating token ret=%d\n", ret);
+@@ -354,6 +356,7 @@
+     p->msg.command = A_AUTH;
+     p->msg.arg0 = ADB_AUTH_TOKEN;
+     p->msg.data_length = ret;
++    t->auth_pending = 1;
+     send_packet(p, t);
+ }
+ 
+@@ -550,7 +553,8 @@
+                 /* No more private keys to try, send the public key */
+                 send_auth_publickey(t);
+             }
+-        } else if (p->msg.arg0 == ADB_AUTH_SIGNATURE) {
++        } else if (p->msg.arg0 == ADB_AUTH_SIGNATURE && t->auth_pending) {
++            t->auth_pending = 0;
+             if (adb_auth_verify(t->token, p->data, p->msg.data_length)) {
+                 adb_auth_verified(t);
+                 t->failed_auth_attempts = 0;
+@@ -1232,7 +1236,7 @@
+     }
+ #else
+     //property_get("ro.adb.secure", value, "0");
+-    auth_enabled = 0;//!strcmp(value, "1");
++    auth_enabled = adb_usb_only;
+     if (auth_enabled)
+         adb_auth_init();
+ 
+@@ -1297,7 +1301,7 @@
+         syscall(SYS_capset, &header, cap);
+ 
+         D("Local port disabled\n");
+-    } else {
++    } else if (!adb_usb_only) {
+         char local_name[30];
+         build_local_name(local_name, sizeof(local_name), server_port);
+         if(install_listener(local_name, "*smartsocket*", NULL, 0)) {
+@@ -1325,6 +1329,10 @@
+     //    local_init(port);
+     //} else 
+     if (!usb) {
++        if (adb_usb_only) {
++            fprintf(stderr, "adbd: USB FunctionFS endpoint unavailable\n");
++            return 1;
++        }
+         printf("Using USB\n");
+         // listen on default port
+         local_init(DEFAULT_ADB_LOCAL_TRANSPORT_PORT);
+@@ -1716,7 +1724,13 @@
+     /* If adbd runs inside the emulator this will enable adb tracing via
+      * adb-debug qemud service in the emulator. */
+     adb_qemu_trace_init();
+-    if((argc > 1) && (!strcmp(argv[1],"recovery"))) {
++    if (argc == 2 && !strcmp(argv[1], "--usb-only")) {
++        if (access(USB_FFS_ADB_EP0, R_OK | W_OK) != 0) {
++            perror("adbd: " USB_FFS_ADB_EP0);
++            return 1;
++        }
++        adb_usb_only = 1;
++    } else if ((argc > 1) && !strcmp(argv[1], "recovery")) {
+         adb_device_banner = "recovery";
+         recovery_mode = 1;
+     }
+--- a/core/adbd/adb.h
++++ b/core/adbd/adb.h
+@@ -204,6 +204,7 @@
+     adisconnect  disconnects;
+ 
+     void *key;
++    int auth_pending;
+     unsigned char token[TOKEN_SIZE];
+     fdevent auth_fde;
+     unsigned failed_auth_attempts;
+@@ -475,6 +476,8 @@
+ #define CHUNK_SIZE (64*1024)
+ 
+ #if !ADB_HOST
++extern int adb_usb_only;
++
+ #define USB_ADB_PATH     "/dev/android_adb"
+ 
+ #define USB_FFS_ADB_PATH  "/dev/usb-ffs/adb/"
+--- a/core/adbd/services.c
++++ b/core/adbd/services.c
+@@ -473,7 +473,7 @@
+         ret = backup_service(BACKUP, arg);
+     } else if(!strncmp(name, "restore:", 8)) {
+         ret = backup_service(RESTORE, NULL);
+-    } else if(!strncmp(name, "tcpip:", 6)) {
++    } else if (!adb_usb_only && !strncmp(name, "tcpip:", 6)) {
+         int port;
+         if (sscanf(name + 6, "%d", &port) == 0) {
+             port = 0;
+--- a/core/adbd/adb_auth_client.c
++++ b/core/adbd/adb_auth_client.c
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <endian.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <resolv.h>
+@@ -24,14 +25,26 @@
+ #include "adb.h"
+ #include "adb_auth.h"
+ #include "fdevent.h"
++/* Use the ADB key layout, but verify with the linked crypto library. */
++#define RSA_verify RSA_verify_mincrypt
+ #include "mincrypt/rsa.h"
++#undef RSA_verify
++
++#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/pem.h>
++#include <openssl/rsa.h>
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
++#include <openssl/core_names.h>
++#include <openssl/param_build.h>
++#endif
+ 
+ #define TRACE_TAG TRACE_AUTH
+ 
+ 
+ struct adb_public_key {
+     struct listnode node;
+-    RSAPublicKey key;
++    EVP_PKEY *key;
+ };
+ 
+ static struct listnode key_list;
+@@ -47,59 +60,120 @@
+ 
+ extern int adb_b64_pton(char const *src, u_char *target, size_t targsize);
+ 
++static EVP_PKEY *import_adb_key(const RSAPublicKey *key)
++{
++    BIGNUM *n = BN_lebin2bn((const unsigned char *)key->n, sizeof(key->n), NULL);
++    BIGNUM *e = BN_new();
++    EVP_PKEY *pkey = NULL;
++    unsigned int exponent = le32toh(key->exponent);
++
++    if (!n || !e || (exponent != 3 && exponent != 65537) ||
++        BN_num_bits(n) != RSANUMBYTES * 8 || !BN_set_word(e, exponent))
++        goto out;
++
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
++    OSSL_PARAM_BLD *builder = OSSL_PARAM_BLD_new();
++    OSSL_PARAM *params = NULL;
++    EVP_PKEY_CTX *import = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
++
++    if (builder && OSSL_PARAM_BLD_push_BN(builder, OSSL_PKEY_PARAM_RSA_N, n) &&
++        OSSL_PARAM_BLD_push_BN(builder, OSSL_PKEY_PARAM_RSA_E, e))
++        params = OSSL_PARAM_BLD_to_param(builder);
++
++    if (import && params && EVP_PKEY_fromdata_init(import) > 0)
++        EVP_PKEY_fromdata(import, &pkey, EVP_PKEY_PUBLIC_KEY, params);
++
++    EVP_PKEY_CTX_free(import);
++    OSSL_PARAM_free(params);
++    OSSL_PARAM_BLD_free(builder);
++#else
++    RSA *rsa = RSA_new();
++    if (rsa && RSA_set0_key(rsa, n, e, NULL)) {
++        n = e = NULL; /* Owned by rsa now. */
++        pkey = EVP_PKEY_new();
++        if (pkey && !EVP_PKEY_set1_RSA(pkey, rsa)) {
++            EVP_PKEY_free(pkey);
++            pkey = NULL;
++        }
++    }
++    RSA_free(rsa);
++#endif
++
++out:
++    BN_free(n);
++    BN_free(e);
++    return pkey;
++}
++
++static void add_key(EVP_PKEY *pkey, struct listnode *list)
++{
++    struct adb_public_key *key;
++
++    if (!pkey)
++        return;
++    if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA ||
++        EVP_PKEY_bits(pkey) != RSANUMBYTES * 8) {
++        EVP_PKEY_free(pkey);
++        return;
++    }
++    key = malloc(sizeof(*key));
++    if (!key) {
++        EVP_PKEY_free(pkey);
++        return;
++    }
++    key->key = pkey;
++    list_add_tail(list, &key->node);
++}
++
+ static void read_keys(const char *file, struct listnode *list)
+ {
+-    struct adb_public_key *key;
+-    FILE *f;
++    FILE *f = fopen(file, "r");
+     char buf[MAX_PAYLOAD];
+-    char *sep;
+-    int ret;
+-
+-    f = fopen(file, "r");
+-    if (!f) {
+-        D("Can't open '%s'\n", file);
+-        return;
+-    }
++
++    if (!f)
++        return;
+ 
+     while (fgets(buf, sizeof(buf), f)) {
+-        /* Allocate 4 extra bytes to decode the base64 data in-place */
+-        key = calloc(1, sizeof(*key) + 4);
+-        if (!key) {
+-            D("Can't malloc key\n");
+-            break;
+-        }
+-
+-        sep = strpbrk(buf, " \t");
++        /* Leave space for the decoder's padding check. */
++        struct {
++            RSAPublicKey key;
++            unsigned char pad[4];
++        } decoded;
++        char *sep = strpbrk(buf, " \t\r\n");
++        int ret;
++
+         if (sep)
+             *sep = '\0';
+-
+-        ret = adb_b64_pton(buf, (u_char *)&key->key, sizeof(key->key) + 4);
+-        if (ret != sizeof(key->key)) {
+-            D("%s: Invalid base64 data ret=%d\n", file, ret);
+-            free(key);
+-            continue;
+-        }
+-
+-        if (key->key.len != RSANUMWORDS) {
+-            D("%s: Invalid key len %d\n", file, key->key.len);
+-            free(key);
+-            continue;
+-        }
+-
+-        list_add_tail(list, &key->node);
++        ret = adb_b64_pton(buf, (u_char *)&decoded, sizeof(decoded));
++        if (ret == sizeof(decoded.key) && le32toh(decoded.key.len) == RSANUMWORDS)
++            add_key(import_adb_key(&decoded.key), list);
+     }
+ 
+     fclose(f);
+ }
+ 
++static void read_pem_keys(const char *file, struct listnode *list)
++{
++    FILE *f = fopen(file, "r");
++    EVP_PKEY *pkey;
++
++    if (!f)
++        return;
++    while ((pkey = PEM_read_PUBKEY(f, NULL, NULL, NULL)) != NULL)
++        add_key(pkey, list);
++    ERR_clear_error();
++    fclose(f);
++}
++
+ static void free_keys(struct listnode *list)
+ {
+-    struct listnode *item;
+-
+     while (!list_empty(list)) {
+-        item = list_head(list);
++        struct listnode *item = list_head(list);
++        struct adb_public_key *key = node_to_item(item, struct adb_public_key, node);
++
+         list_remove(item);
+-        free(node_to_item(item, struct adb_public_key, node));
++        EVP_PKEY_free(key->key);
++        free(key);
+     }
+ }
+ 
+@@ -117,6 +191,8 @@
+             read_keys(path, &key_list);
+         }
+     }
++    if (adb_usb_only)
++        read_pem_keys("/adb_keys.pem", &key_list);
+ }
+ 
+ int adb_auth_generate_token(void *token, size_t token_size)
+@@ -134,6 +210,20 @@
+     return ret * token_size;
+ }
+ 
++static int verify_signature(EVP_PKEY *key, const void *sig,
++                            size_t siglen, const void *token)
++{
++    EVP_PKEY_CTX *verify = EVP_PKEY_CTX_new(key, NULL);
++    int valid = 0;
++
++    if (verify && EVP_PKEY_verify_init(verify) > 0 &&
++        EVP_PKEY_CTX_set_rsa_padding(verify, RSA_PKCS1_PADDING) > 0 &&
++        EVP_PKEY_CTX_set_signature_md(verify, EVP_sha1()) > 0)
++        valid = EVP_PKEY_verify(verify, sig, siglen, token, TOKEN_SIZE) == 1;
++    EVP_PKEY_CTX_free(verify);
++    return valid;
++}
++
+ int adb_auth_verify(void *token, void *sig, int siglen)
+ {
+     struct listnode *item;
+@@ -145,7 +235,7 @@
+ 
+     list_for_each(item, &key_list) {
+         key = node_to_item(item, struct adb_public_key, node);
+-        ret = RSA_verify(&key->key, sig, siglen, token);
++        ret = verify_signature(key->key, sig, siglen, token);
+         if (ret)
+             return 1;
+     }
+@@ -228,6 +318,8 @@
+ 
+     list_init(&key_list);
+     adb_auth_reload_keys();
++    if (adb_usb_only)
++        return;
+ 
+     fd = android_get_control_socket("adbd");
+     if (fd < 0) {

@@ -1,0 +1,108 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+daemon=/usr/bin/adbd
+pidfile=/run/ok8mp-adbd.pid
+gadget=/sys/kernel/config/usb_gadget/ok8mp-adb
+config=$gadget/configs/c.1
+function=$gadget/functions/ffs.adb
+ffs=/dev/usb-ffs/adb
+udc=38100000.usb
+
+running()
+{
+	start-stop-daemon -K -q -t -p "$pidfile" -x "$daemon"
+}
+
+status()
+{
+	running && [ "$(cat "$gadget/UDC" 2>/dev/null)" = "$udc" ]
+}
+
+stop()
+{
+	if [ -f "$gadget/UDC" ] && [ -n "$(cat "$gadget/UDC")" ]; then
+		printf '\n' > "$gadget/UDC" || return 1
+	fi
+	if running; then
+		start-stop-daemon -K -q -p "$pidfile" -x "$daemon" || return 1
+		for attempt in 1 2 3 4 5; do
+			running || break
+			sleep 1
+		done
+		running && return 1
+	fi
+	rm -f "$pidfile" || return 1
+	if awk -v dir="$ffs" '$2 == dir && $3 == "functionfs" { found = 1 } END { exit !found }' /proc/mounts; then
+		umount "$ffs" || return 1
+	fi
+	[ -d "$gadget" ] || return 0
+	rm -f "$config/ffs.adb" || return 1
+	for dir in "$function" "$config" "$gadget/strings/0x409" "$gadget"; do
+		[ ! -d "$dir" ] || rmdir "$dir" || return 1
+	done
+}
+
+start_gadget()
+(
+	set -e
+	trap 'result=$?; if [ "$result" -ne 0 ]; then stop || :; fi; exit "$result"' EXIT
+	mkdir "$gadget"
+	# Linux USB composite gadget ID for local development.
+	printf '0x1d6b\n' > "$gadget/idVendor"
+	printf '0x0104\n' > "$gadget/idProduct"
+	printf '0x0200\n' > "$gadget/bcdUSB"
+	mkdir "$gadget/strings/0x409" "$config" "$function"
+	printf 'Forlinx\n' > "$gadget/strings/0x409/manufacturer"
+	printf 'OK8MP-C USB ADB\n' > "$gadget/strings/0x409/product"
+	if [ -r /sys/devices/soc0/serial_number ]; then
+		cat /sys/devices/soc0/serial_number > "$gadget/strings/0x409/serialnumber"
+	fi
+	ln -s "$function" "$config/ffs.adb"
+	mkdir -p "$ffs"
+	mount -t functionfs adb "$ffs"
+	# Legacy adbd passes its terminal type to shell sessions.
+	TERM=xterm-256color start-stop-daemon -S -q -b -m -p "$pidfile" \
+		-x "$daemon" -- --usb-only 9>&-
+
+	# adbd must install its FunctionFS descriptors before binding the UDC.
+	for attempt in 1 2 3 4 5; do
+		if [ "$(cat "$function/ready")" = 1 ]; then
+			printf '%s\n' "$udc" > "$gadget/UDC"
+			exit 0
+		fi
+		sleep 1
+	done
+	printf '%s\n' 'USB ADB failed to initialize FunctionFS' >&2
+	exit 1
+)
+
+start()
+{
+	[ -x "$daemon" ] || return 0
+	# The DWC3 controller may probe after BusyBox starts its services.
+	attempts=0
+	while [ ! -d "/sys/class/udc/$udc" ]; do
+		if [ "$attempts" -eq 30 ]; then
+			printf 'USB ADB: controller %s did not appear\n' "$udc" >&2
+			return 1
+		fi
+		attempts=$((attempts + 1))
+		sleep 1
+	done
+	status && return 0
+	stop || return 1
+	if [ ! -d "${gadget%/*}" ]; then
+		mount -t configfs configfs /sys/kernel/config || return 1
+	fi
+	start_gadget
+}
+
+exec 9>/run/ok8mp-adb.lock
+flock -x 9 || exit 1
+
+case "${1:-}" in
+	start|stop|status) "$1" ;;
+	restart) stop && start ;;
+	*) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+esac

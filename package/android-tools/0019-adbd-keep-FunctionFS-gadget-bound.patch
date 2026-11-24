@@ -1,0 +1,117 @@
+Subject: [PATCH] adbd: keep the FunctionFS gadget bound across reconnects
+
+Keep ep0 and its descriptors when a USB transport disconnects. The
+configfs gadget is unregistered if all of the FunctionFS descriptors
+are closed, which prevents the host from reconnecting.
+
+Upstream: not applicable (legacy adbd with configfs)
+Signed-off-by: R0xy <liluoxi.llx@alibaba-inc.com>
+
+--- a/core/adbd/usb_linux_client.c
++++ b/core/adbd/usb_linux_client.c
+@@ -271,23 +271,25 @@
+ {
+     ssize_t ret;
+ 
+-    D("OPENING %s\n", USB_FFS_ADB_EP0);
+-    h->control = adb_open(USB_FFS_ADB_EP0, O_RDWR);
+     if (h->control < 0) {
+-        D("[ %s: cannot open control endpoint: errno=%d]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
+-    }
+-
+-    ret = adb_write(h->control, &descriptors, sizeof(descriptors));
+-    if (ret < 0) {
+-        D("[ %s: write descriptors failed: errno=%d ]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
+-    }
+-
+-    ret = adb_write(h->control, &strings, sizeof(strings));
+-    if (ret < 0) {
+-        D("[ %s: writing strings failed: errno=%d]\n", USB_FFS_ADB_EP0, errno);
+-        goto err;
++        D("OPENING %s\n", USB_FFS_ADB_EP0);
++        h->control = adb_open(USB_FFS_ADB_EP0, O_RDWR);
++        if (h->control < 0) {
++            D("[ %s: cannot open control endpoint: errno=%d]\n", USB_FFS_ADB_EP0, errno);
++            return;
++        }
++
++        ret = adb_write(h->control, &descriptors, sizeof(descriptors));
++        if (ret < 0) {
++            D("[ %s: write descriptors failed: errno=%d ]\n", USB_FFS_ADB_EP0, errno);
++            goto close_control;
++        }
++
++        ret = adb_write(h->control, &strings, sizeof(strings));
++        if (ret < 0) {
++            D("[ %s: writing strings failed: errno=%d]\n", USB_FFS_ADB_EP0, errno);
++            goto close_control;
++        }
+     }
+ 
+     h->bulk_out = adb_open(USB_FFS_ADB_OUT, O_RDWR);
+@@ -305,19 +307,15 @@
+     return;
+ 
+ err:
+-    if (h->bulk_in > 0) {
+-        adb_close(h->bulk_in);
+-        h->bulk_in = -1;
+-    }
+-    if (h->bulk_out > 0) {
++    if (h->bulk_out >= 0) {
+         adb_close(h->bulk_out);
+         h->bulk_out = -1;
+     }
+-    if (h->control > 0) {
+-        adb_close(h->control);
+-        h->control = -1;
+-    }
+     return;
++
++close_control:
++    adb_close(h->control);
++    h->control = -1;
+ }
+ 
+ static void *usb_ffs_open_thread(void *x)
+@@ -327,14 +325,14 @@
+     while (1) {
+         // wait until the USB device needs opening
+         adb_mutex_lock(&usb->lock);
+-        while (usb->control != -1)
++        while (usb->bulk_out != -1)
+             adb_cond_wait(&usb->notify, &usb->lock);
+         adb_mutex_unlock(&usb->lock);
+ 
+         while (1) {
+             init_functionfs(usb);
+ 
+-            if (usb->control >= 0)
++            if (usb->bulk_out >= 0 && usb->bulk_in >= 0)
+                 break;
+ 
+             adb_sleep_ms(1000);
+@@ -431,10 +429,10 @@
+         D("[ kick: sink (fd=%d) clear halt failed (%d) ]", h->bulk_out, errno);
+ 
+     adb_mutex_lock(&h->lock);
+-    adb_close(h->control);
++    /* Closing ep0 would unregister the configfs gadget. */
+     adb_close(h->bulk_out);
+     adb_close(h->bulk_in);
+-    h->control = h->bulk_out = h->bulk_in = -1;
++    h->bulk_out = h->bulk_in = -1;
+ 
+     // notify usb_ffs_open_thread that we are disconnected
+     adb_cond_signal(&h->notify);
+@@ -456,7 +454,7 @@
+ 
+     h->control  = -1;
+     h->bulk_out = -1;
+-    h->bulk_out = -1;
++    h->bulk_in = -1;
+ 
+     adb_cond_init(&h->notify, 0);
+     adb_mutex_init(&h->lock, 0);
