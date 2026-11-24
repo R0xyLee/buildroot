@@ -3,10 +3,20 @@
 DAEMON="sshguard"
 PIDFILE="/var/run/$DAEMON.pid"
 
+setup_chain() {
+	"$1" -w -n -L sshguard >/dev/null 2>&1 ||
+		"$1" -w -N sshguard || return 1
+	"$1" -w -C INPUT -j sshguard >/dev/null 2>&1 ||
+		"$1" -w -A INPUT -j sshguard
+}
+
 start() {
 	printf 'Starting %s: ' "$DAEMON"
-	iptables -L sshguard > /dev/null 2>&1 || \
-	    (iptables -N sshguard && iptables -A INPUT -j sshguard)
+	if ! setup_chain iptables ||
+	    { [ -r /proc/net/if_inet6 ] && ! setup_chain ip6tables; }; then
+		echo "FAIL (firewall setup)"
+		return 1
+	fi
 	start-stop-daemon -S -q -b -p /run/sshguard.pid \
 		-x /usr/sbin/sshguard -- -i /run/sshguard.pid
 	status=$?
