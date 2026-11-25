@@ -1,0 +1,71 @@
+tftpd: Fix address family selection when receiving requests
+
+Use the configure test for struct msghdr.msg_control and obtain the
+bound socket family before enabling packet information. Populate the
+fallback reply address only after recvfrom has initialized the peer.
+
+--- a/tftpd/recvfrom.c
++++ b/tftpd/recvfrom.c
+@@ -24,7 +24,7 @@
+ #include <machine/param.h>      /* Needed on some versions of FreeBSD */
+ #endif
+ 
+-#if defined(HAVE_RECVMSG) && defined(HAVE_MSGHDR_MSG_CONTROL)
++#if defined(HAVE_RECVMSG) && defined(HAVE_STRUCT_MSGHDR_MSG_CONTROL)
+ 
+ #ifdef HAVE_SYS_UIO_H
+ # include <sys/uio.h>
+@@ -162,6 +162,8 @@
+ #endif
+ #endif
+     } control_un;
++    union sock_addr bound;
++    socklen_t bound_len = sizeof(bound);
+     int on = 1;
+ #ifdef IP_PKTINFO
+     struct in_pktinfo pktinfo;
+@@ -170,18 +172,22 @@
+     struct in6_pktinfo pktinfo6;
+ #endif
+ 
++    /* Determine the socket family before recvmsg fills in the peer. */
++    if (getsockname(s, &bound.sa, &bound_len) < 0)
++        return -1;
++
+     /* Try to enable getting the return address */
+ #ifdef IP_RECVDSTADDR
+-    if (from->sa.sa_family == AF_INET)
++    if (bound.sa.sa_family == AF_INET)
+         setsockopt(s, IPPROTO_IP, IP_RECVDSTADDR, &on, sizeof(on));
+ #endif
+ #ifdef IP_PKTINFO
+-    if (from->sa.sa_family == AF_INET)
++    if (bound.sa.sa_family == AF_INET)
+         setsockopt(s, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
+ #endif
+ #ifdef HAVE_IPV6
+ #ifdef IPV6_RECVPKTINFO
+-    if (from->sa.sa_family == AF_INET6)
++    if (bound.sa.sa_family == AF_INET6)
+         setsockopt(s, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
+ #endif
+ #endif
+@@ -286,12 +292,17 @@
+ {
+     /* There is no way we can get the local address, fudge it */
+     socklen_t fromlen = sizeof(*from);
++    int n;
++
++    n = recvfrom(s, buf, len, flags, &from->sa, &fromlen);
++    if (n < 0)
++        return n;
+ 
+     bzero(myaddr, sizeof(*myaddr));
+     myaddr->sa.sa_family = from->sa.sa_family;
+     sa_set_port(myaddr, htons(IPPORT_TFTP));
+ 
+-    return recvfrom(s, buf, len, flags, &from->sa, &fromlen);
++    return n;
+ }
+ 
+ #endif
