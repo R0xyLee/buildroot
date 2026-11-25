@@ -1,0 +1,1 @@
+OPTIONS="-l -s /var/lib/tftpboot -m /etc/tftpd.remap"
