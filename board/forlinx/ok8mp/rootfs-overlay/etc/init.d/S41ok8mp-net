@@ -54,12 +54,19 @@ start()
 
 stop()
 {
+	status || return 0
 	start-stop-daemon -K -q -o -p "$PIDFILE" -n "$NAME" || return
 	for attempt in 1 2 3 4 5; do
-		status || return 0
+		status || break
 		sleep 1
 	done
-	! status
+	! status || return 1
+
+	for iface in eth0 eth1; do
+		if grep -q "^$iface=" "$IFSTATE" 2>/dev/null; then
+			ifdown "$iface" || return 1
+		fi
+	done
 }
 
 case "${1:-}" in
