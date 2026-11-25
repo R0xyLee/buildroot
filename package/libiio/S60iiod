@@ -5,11 +5,13 @@ PIDFILE="/var/run/$DAEMON.pid"
 
 # Server-side demuxing by default
 IIOD_OPTS="-D"
+IIOD_ENABLE=yes
 
 # shellcheck source=/dev/null
 [ -r "/etc/default/$DAEMON" ] && . "/etc/default/$DAEMON"
 
 start() {
+	[ "$IIOD_ENABLE" = yes ] || return 0
 	printf 'Starting %s: ' "$DAEMON"
 	# shellcheck disable=SC2086 # we need the word splitting
 	start-stop-daemon --start --background --make-pidfile \
@@ -25,6 +27,7 @@ start() {
 }
 
 stop() {
+	[ -f "$PIDFILE" ] || return 0
 	printf 'Stopping %s: ' "$DAEMON"
 	start-stop-daemon --stop --pidfile "$PIDFILE" --exec "/usr/sbin/$DAEMON"
 	status=$?
