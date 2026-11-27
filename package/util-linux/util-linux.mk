@@ -12,6 +12,16 @@ UTIL_LINUX_VERSION = $(UTIL_LINUX_VERSION_MAJOR).5
 UTIL_LINUX_SOURCE = util-linux-$(UTIL_LINUX_VERSION).tar.xz
 UTIL_LINUX_SITE = $(BR2_KERNEL_MIRROR)/linux/utils/util-linux/v$(UTIL_LINUX_VERSION_MAJOR)
 
+ifeq ($(BR2_PACKAGE_UTIL_LINUX_DMESG):$(UTIL_LINUX_OVERRIDE_SRCDIR),y:)
+UTIL_LINUX_DMESG_SOURCE_DIR = $(UTIL_LINUX_PKGDIR)/dmesg-$(UTIL_LINUX_VERSION)
+UTIL_LINUX_DMESG_SOURCES = $(addprefix $(UTIL_LINUX_DMESG_SOURCE_DIR)/,dmesg.c dmesg.1.adoc)
+
+define UTIL_LINUX_COPY_DMESG_SOURCES
+	$(INSTALL) -m 0644 $(UTIL_LINUX_DMESG_SOURCES) $(@D)/sys-utils/
+endef
+UTIL_LINUX_PRE_BUILD_HOOKS += UTIL_LINUX_COPY_DMESG_SOURCES
+endif
+
 # README.licensing claims that some files are GPL-2.0 only, but this is not
 # true. Some files are GPL-3.0+ but only in tests and optionally in hwclock
 # (but we disable that option). rfkill uses an ISC-style license.
@@ -348,6 +358,8 @@ UTIL_LINUX_POST_INSTALL_TARGET_HOOKS += UTIL_LINUX_GETTY_SYMLINK
 
 $(eval $(autotools-package))
 $(eval $(host-autotools-package))
+
+$(UTIL_LINUX_TARGET_BUILD): $(UTIL_LINUX_DMESG_SOURCES)
 
 # Must be included after the autotools-package call, to make sure all variables
 # are available
